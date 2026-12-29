@@ -54,7 +54,7 @@ def create_solver(
         )
 
     if projection and not partition:
-        solver = WithProjectionWrapper(solver)
+        solver = WithProjectionWrapper(solver, computation_logger=logger)
 
     if partition:
         solver = WithPartitioningWrapper(
