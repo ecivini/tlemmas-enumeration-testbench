@@ -13,14 +13,14 @@ authors = [
 ]
 keywords = ["SMT", "Knowledge Compilation", "Enumeration"]
 dependencies = [
-    "allsat_cnf @ git+https://github.com/masinag/allsat-cnf@main",
+    "allsat_cnf @ git+https://github.com/masinag/allsat-cnf@c887bd306448a370cf88e4a1854e60c9067543bc",
     "Cython==3.0.8",
     "matplotlib==3.10.8",
     "natsort>=8.4.0",
     "numpy==2.4.2",
     "PySMT>=0.10.0",
     "PyYAML==6.0.3",
-    "tlemma-enum @ git+https://github.com/ecivini/tlemmas-enumeration@develop",
+    "tlemma-enum @ https://zenodo.org/records/24594964/files/tlemma-enum-1.0.0.zip",
 ]
 
 [tool.setuptools]

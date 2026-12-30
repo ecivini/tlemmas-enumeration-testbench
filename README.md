@@ -1,30 +1,72 @@
-# A Theory-Agnostic Approach to Theory-Lemma Enumeration in SMT - Experimental Evaluation
+# Theory-Lemma Enumeration in SMT - Experimental Evaluation
 
-This repository contains the experimental evaluation for the following paper.
-
-[1] E. Civini, G. Masina, G. Spallitta, and R. Sebastiani,
-[“Beyond Eager Encodings: A Theory-Agnostic Approach to Theory-Lemma Enumeration in SMT”](https://doi.org/10.1007/978-3-032-32589-1_18),
-IJCAR 2026.
-
-To reproduce the published experiments, use the
-[ijcar-2026 tag](https://github.com/ecivini/tlemmas-enumeration-testbench/tree/ijcar-2026)
-and follow its README.
-
-This branch also evaluates additional unpublished algorithms.
+This testbench compares sequential and parallel theory-lemma enumeration
+on randomly generated SMT formulas, temporal planning (Painter) and
+numeric planning (block-grouping).
 
 ## Installation
 
-From the repository root, install the locked dependencies with uv and install
-MathSAT through PySMT. Keep the environment active for the commands below.
+Extract the source ZIP and the data ZIP for new runs or the results ZIP
+for plots. All three extract into `tlemmas-enumeration-testbench-1.0.0/`.
+
+Use [uv](https://docs.astral.sh/uv/) and Git on Linux. MathSAT requires
+a C/C++ toolchain, Python headers and GMP development libraries.
 
 ```bash
-uv sync --locked
+cd tlemmas-enumeration-testbench-1.0.0
+uv sync --locked --python 3.12
 source .venv/bin/activate
-pysmt-install --msat
 ```
 
-Checking lemmas also requires TabularAllSAT. Build it once and set
-`TABULARALLSAT_PATH` in each shell used for checking.
+## Plot saved results
+
+Install `pdflatex` and run the following command. It adds missing lemma
+statistics to the extracted `logs.json` files and writes figures to `plots/`.
+
+```bash
+PLOT_LEMMA_STATS=1 ./plot.sh
+```
+
+## Enumerate theory lemmas
+
+```bash
+pysmt-install --msat
+pysmt-install --check
+cp config.yaml.example config.yaml
+```
+
+### Experimental settings
+
+To reproduce the experiments in the paper, set the following values in `config.yaml`:
+
+```yaml
+processes: 1
+allsmt_processes: 50
+memory: 102400 # 100 GiB
+```
+
+Set `benchmarks` and `timeout` according to the benchmark family.
+
+| Family            | `benchmarks`                                    | `timeout` (seconds) |
+| ----------------- | ----------------------------------------------- | ------------------: |
+| Synthetic         | `["data/benchmark/synthetic"]`                  |                3600 |
+| Temporal planning | `["data/benchmark/planning"]`                   |                3600 |
+| Numeric planning  | `["data/benchmark/numeric-planning-canonical"]` |               14400 |
+
+Run all five commands below for synthetic and temporal planning benchmarks, and only the last two for numeric planning. Set `family` to the corresponding directory name.
+
+```bash
+family=planning
+python scripts/benchmark_controller.py test_baseline/$family tlemmas_gen --solver sequential
+python scripts/benchmark_controller.py test_divconq/$family tlemmas_gen --solver parallel
+python scripts/benchmark_controller.py test_divconq_proj/$family tlemmas_gen --solver parallel --projection
+python scripts/benchmark_controller.py test_divconq_proj_part/$family tlemmas_gen --solver parallel --projection --partition
+python scripts/benchmark_controller.py test_divconq_proj_part_divbyproj/$family tlemmas_gen --solver parallel --projection --partition --parallel-divide-strategy projection
+```
+
+## Check the baseline lemmas
+
+Build TabularAllSAT and set its path in the current shell.
 
 ```bash
 git clone https://github.com/giuspek/tabularAllSAT.git
@@ -32,132 +74,14 @@ git clone https://github.com/giuspek/tabularAllSAT.git
 export TABULARALLSAT_PATH="$PWD/tabularAllSAT/cdcl-vsads/solver"
 ```
 
-## Configuration
-
-Run `scripts/benchmark_controller.py` from the repository root so it reads
-`config.yaml` there. To create a configuration, copy the template.
-
-```bash
-cp config.yaml.example config.yaml
-```
-
-The controller requires every key below, including both checker settings.
-Leave the two lemma directories empty while generating T-lemmas.
+Set the `tlemmas_dir` field in `config.yaml` to configure which set of lemmas
+to check.
 
 ```yaml
-# Resource limits
-memory: 16384 # Address space per process in MiB (16 GiB)
-timeout: 3600 # Time limit per instance in seconds (1 hour)
-
-# Parallelism
-processes: 1 # Instances to run concurrently
-allsmt_processes: 14 # All-SMT workers per instance for parallel enumeration
-
-# Input directories to search for problem.smt2
-benchmarks:
-  - "data/benchmark/planning/h3/Painter"
-
-# Checker inputs
-tlemmas_dir: "" # Run directory containing the T-lemmas to check
-gt_tlemmas_dir: "" # Optional projected run for model count comparisons
-
-# Checker parallelism
-tlemmas_check_parallel_workers: 4 # AllSAT workers per instance
-# Number of projected variables used to split the work into partial models
-tlemmas_check_num_projected_vars_per_partial_model: 10
-
-# Parent directory for all runs
-results: "results/"
+tlemmas_dir: "results/test_baseline/planning"
+gt_tlemmas_dir: "results/test_divconq_proj/planning"
 ```
-
-## Benchmark structure
-
-Each directory in `benchmarks` is the root of a benchmark collection.
-The controller searches each root recursively for problem instances named `problem.smt2`.
-An instance can also have a `queries/` directory beside `problem.smt2`.
-Generation and checking both collect atoms from `problem.smt2` and every
-`queries/*.smt2` file. The query formulas are never asserted.
-
-## Generating T-lemmas
-
-Use a distinct run name for each algorithm.
 
 ```bash
-# baseline enumerates total assignments sequentially with MathSAT.
-python3 scripts/benchmark_controller.py baseline tlemmas_gen --solver sequential
-
-# parallel splits the search into subproblems and solves them in parallel.
-python3 scripts/benchmark_controller.py parallel tlemmas_gen --solver parallel
-
-# projected restricts parallel enumeration to assignments over theory atoms.
-python3 scripts/benchmark_controller.py projected tlemmas_gen --solver parallel --projection
-
-# partitioned groups theory atoms by shared variables and enumerates each group.
-python3 scripts/benchmark_controller.py partitioned tlemmas_gen --solver parallel --partition
-```
-
-Parallel enumeration uses partial All-SMT to split the search by default.
-Use `--parallel-divide-strategy projection` to split by projected enumeration.
-The separate `--projection` flag projects onto theory atoms.
-Partitioning already uses theory atoms.
-With `--partition`, add `--partition-find-components` to restrict each partition
-to relevant conjuncts or `--partition-share-tlemmas` to reuse learned lemmas
-across partitions.
-
-With `results: "results/"`, the `baseline` run writes the lemmas and statistics
-for each instance under `results/baseline/`. Each instance keeps its path
-relative to the configured Painter directory.
-
-```text
-results/baseline/
-├── 3_1/
-│   ├── tlemmas.smt2
-│   └── logs.json
-└── 3_2/
-    ├── tlemmas.smt2
-    └── logs.json
-```
-
-Rerun the same command to resume an interrupted run. The controller skips
-any instance whose output directory already contains `logs.json`. Use a new
-run name when changing settings to avoid reusing earlier results.
-
-## Checking T-lemmas
-
-To check the baseline lemmas, first generate the `baseline` and `projected`
-runs above using the same benchmark roots. Then update `config.yaml`.
-
-```yaml
-tlemmas_dir: "results/baseline"
-gt_tlemmas_dir: "results/projected"
-```
-
-The checker counts satisfying assignments of the Boolean abstraction of the
-problem and its lemmas. Like projected generation, it projects onto the
-distinct normalized theory atoms from the problem and its queries. This
-includes atoms that occur only in queries and excludes atoms introduced
-only by lemmas.
-
-For each matching instance, including those with queries, the checker compares
-that count with the top-level `Total models` in the `projected` run's `logs.json`.
-
-Leave `gt_tlemmas_dir` empty to skip the count comparison.
-
-```bash
-python3 scripts/benchmark_controller.py check-baseline tlemmas_check
-```
-
-The checker writes its own logs under `results/check-baseline/`. Inspect the
-controller summary and, if any checks failed, `results/check-baseline/errors.json`.
-
-## Plotting
-
-Plotting requires `pdflatex`. Compare two runs using the timeout in seconds
-from `config.yaml`.
-
-```bash
-python3 scripts/plots/compare_tlemmas_generation_time.py \
-  --data results/baseline Baseline tab:blue \
-  --data results/parallel Parallel tab:orange \
-  --timeout 3600 --out-dir plots/comparison
+python scripts/benchmark_controller.py check-baseline tlemmas_check
 ```
