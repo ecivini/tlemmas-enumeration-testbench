@@ -2,38 +2,26 @@ import multiprocessing
 import os
 import subprocess
 from tempfile import TemporaryDirectory
-from typing import Callable, Iterator, Protocol
+from typing import Iterator, Protocol
 
-import numpy as np
 from allsat_cnf.label_cnfizer import LabelCNFizer
 from allsat_cnf.utils import is_cnf
 from pysmt.fnode import FNode
 from pysmt.formula import FormulaManager
 from pysmt.shortcuts import get_env
-from tasks.dimacs import DimacsInterface
-from tasks.dimacs import read_models as read_models_cython
+from tasks.dimacs import DimacsInterface, read_models
 
 
-def _run_cmd(cmd: list[str], cwd: str) -> None:
-    proc = subprocess.Popen(
-        args=cmd,
-        cwd=cwd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        # stdout=subprocess.PIPE,
-        # stderr=subprocess.STDOUT,
-        # text=True,
-    )
-    proc.wait()
-    # print("STDOUT of TabularAllSAT:", file=sys.stderr)
-    #
-    # print("".join(proc.stdout.readlines()), file=sys.stderr)
+def _prepare_cnf(formula: FNode, projected_vars: list[FNode]) -> tuple[FNode, list[FNode]]:
+    # Resolve an empty projection before CNF conversion introduces auxiliary variables.
+    projected_vars = projected_vars or list(formula.get_free_variables())
+    if not is_cnf(formula):
+        formula = LabelCNFizer().convert_as_formula(formula)
+    return formula, projected_vars
 
 
 class ProjectedModelEnumerator(Protocol):
-    def projected_allsat(
-        self, formula: FNode, projected_vars: list[FNode], total: bool = True
-    ) -> Iterator[dict[FNode, bool]]: ...
+    def projected_allsat(self, formula: FNode, projected_vars: list[FNode]) -> Iterator[dict[FNode, bool]]: ...
 
 
 class TabularAllSATInterface(ProjectedModelEnumerator):
@@ -44,7 +32,7 @@ class TabularAllSATInterface(ProjectedModelEnumerator):
         if not (os.path.isfile(ta_bin) and os.access(ta_bin, os.X_OK)):
             raise ValueError(f"TabularAllSAT binary not found or not executable: {ta_bin}")
 
-        self.ta_bin = ta_bin
+        self.ta_bin = os.path.abspath(ta_bin)
 
     def projected_allsat(
         self, formula: FNode, projected_vars: list[FNode], total: bool = True
@@ -53,28 +41,24 @@ class TabularAllSATInterface(ProjectedModelEnumerator):
         Enumerates projected models using TabularAllSAT.
 
         >>> from pysmt.shortcuts import Symbol
-        >>> from scripts.tasks.tabularallsat import TabularAllSATInterface
-        >>> import os, sys
-        >>> this_module = sys.modules['scripts.tasks.tabularallsat']
-        >>> project_root = os.path.join(os.path.dirname(os.path.abspath(this_module.__file__)), "../../")
-        >>> solver_path = os.path.join(project_root, "tabularAllSAT/cdcl-vsads/solver")
-        >>> ta_interface = TabularAllSATInterface(solver_path)
+        >>> ta_interface = TabularAllSATInterface(os.environ["TABULARALLSAT_PATH"])
         >>> x, y, z = Symbol("x"), Symbol("y"), Symbol("z")
 
-        >>> list(ta_interface.projected_allsat(x & y & z, [x, y]))
-        [{x: True, y: True}]
+        >>> models = list(ta_interface.projected_allsat(x & y & z, [x, y]))
+        >>> assert models == [{x: True, y: True}]
 
-        >>> list(ta_interface.projected_allsat(x & ~y, [x, y]))
-        [{x: True, y: False}]
+        >>> models = list(ta_interface.projected_allsat(x & ~y, [x, y]))
+        >>> assert models == [{x: True, y: False}]
 
         >>> assert len(list(ta_interface.projected_allsat(x | y, [x]))) == 2
+        >>> assert list(ta_interface.projected_allsat(x | y, [x], total=False)) == [{}]
 
         >>> assert len(list(ta_interface.projected_allsat(x | y, [x, y]))) == 3
 
-        >>> assert len(list(ta_interface.projected_allsat((x & y) | (y & z) | (x & z), [x, y, z]))) == 4
+        >>> majority = (x & y) | (y & z) | (x & z)
+        >>> assert len(list(ta_interface.projected_allsat(majority, [x, y, z]))) == 4
         """
-        if not is_cnf(formula):
-            formula = LabelCNFizer().convert_as_formula(formula)
+        formula, projected_vars = _prepare_cnf(formula, projected_vars)
         yield from self._invoke_solver(formula, projected_vars, total)
 
     def _invoke_solver(self, formula: FNode, projected_vars: list[FNode], total: bool) -> Iterator[dict[FNode, bool]]:
@@ -89,16 +73,17 @@ class TabularAllSATInterface(ProjectedModelEnumerator):
             solver_options_cmd = ["--enum_total"] if total else []
             cmd = [self.ta_bin] + solver_options_cmd + ["--output-file=1"]
             cmd += [dimacs_file]
-            _run_cmd(cmd, tmpdir)
-
-            yield from self._read_models(f"{tmpdir}/output.txt", dimacs.int_list_to_model)
-
-    @staticmethod
-    def _read_models(
-        model_file: str,
-        int_list_to_model: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
-    ) -> Iterator[dict[FNode, bool]]:
-        yield from read_models_cython(model_file, int_list_to_model)
+            proc = subprocess.run(cmd, cwd=tmpdir, capture_output=True, text=True)
+            # TabularAllSAT exits with 20 after exhausting the search, even on SAT.
+            if proc.returncode != 20:
+                raise RuntimeError(f"TabularAllSAT exit {proc.returncode}: {proc.stderr.strip()}")
+            # A contradiction during initialization produces no output file.
+            if "s MODEL COUNT\n0\n" in proc.stdout:
+                return
+            model_file = f"{tmpdir}/output.txt"
+            if not os.path.isfile(model_file):
+                raise RuntimeError("TabularAllSAT did not write output.txt")
+            yield from read_models(model_file, dimacs.int_list_to_model)
 
 
 _PARTIAL_MODELS: list[dict[FNode, bool]] | None = None
@@ -137,7 +122,7 @@ class ParallelWrapper(ProjectedModelEnumerator):
         """Worker function for parallel all-smt extension
 
         Args:
-            args: tuple of (model_id,) where model_id is the index of the partial model to process
+            args: A tuple containing the partial model index.
 
         Returns:
             list of models found by the worker
@@ -153,16 +138,13 @@ class ParallelWrapper(ProjectedModelEnumerator):
             for atom, value in ((mgr.normalize(a), v) for a, v in _PARTIAL_MODELS[model_id].items())
         ]
 
-        found_models = self.ta_interface.projected_allsat(mgr.And(_PHI, *model), projected_vars=_PHI_ATOMS, total=True)
+        found_models = self.ta_interface.projected_allsat(mgr.And(_PHI, *model), projected_vars=_PHI_ATOMS)
 
         return list(found_models)
 
-    def projected_allsat(
-        self, formula: FNode, projected_vars: list[FNode], total: bool = True
-    ) -> Iterator[dict[FNode, bool]]:
+    def projected_allsat(self, formula: FNode, projected_vars: list[FNode]) -> Iterator[dict[FNode, bool]]:
         print("CNFizing formula for parallel enumeration...", flush=True)
-        if not is_cnf(formula):
-            formula = LabelCNFizer().convert_as_formula(formula)
+        formula, projected_vars = _prepare_cnf(formula, projected_vars)
         print("Generating partial models for parallel enumeration...", flush=True)
         if self.num_vars_per_partial_model > 0:
             partial_projected_vars = projected_vars[: self.num_vars_per_partial_model]
@@ -170,6 +152,8 @@ class ParallelWrapper(ProjectedModelEnumerator):
             partial_projected_vars = projected_vars
         partial_models = list(self.ta_interface.projected_allsat(formula, partial_projected_vars, total=False))
         print(f"Found {len(partial_models)} partial models")
+        if not partial_models:
+            return
         worker_args = [(i,) for i in range(len(partial_models))]
 
         # Use a process pool to maintain constant number of workers

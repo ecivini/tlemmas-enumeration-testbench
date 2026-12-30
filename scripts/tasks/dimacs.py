@@ -90,9 +90,10 @@ class DimacsInterface:
         clauses = get_clauses(formula)
         n_clauses = len(clauses)
 
-        pv = [self._lit_to_int[var] for var in projected_vars]
+        pv = [self._lit_to_int[var] for var in projected_vars or variables]
         yield f"p cnf {n_vars} {n_clauses} {len(pv)}\n"
-        yield f"c p show {' '.join(map(str, pv))}\n"
+        if pv:
+            yield f"c p show {' '.join(map(str, pv))}\n"
         yield from map(self._clause_to_str, clauses)
 
     def _clause_to_str(self, clause: FNode) -> str:
