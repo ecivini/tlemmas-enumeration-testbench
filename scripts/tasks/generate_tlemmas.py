@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from pysmt.fnode import FNode
-from pysmt.shortcuts import And, read_smtlib, write_smtlib
+from pysmt.shortcuts import And, is_sat, read_smtlib, write_smtlib
+from tlemma_enum.formula import get_theory_atoms
 from tlemma_enum.solvers import (
     DivideByPartialAllSMTStrategy,
     DivideByProjectedEnumerationStrategy,
@@ -90,6 +91,9 @@ def run_enumeration(
 
     start_time = time.time()
     sat = solver.check_all_sat(formula, atoms=atoms)
+    # With no theory partitions, the wrapper never checks the Boolean formula.
+    if isinstance(solver, WithPartitioningWrapper) and not get_theory_atoms(atoms):
+        sat = is_sat(formula, solver_name="msat")
     total_time = time.time() - start_time
 
     tlemmas = solver.get_theory_lemmas()
@@ -97,7 +101,7 @@ def run_enumeration(
 
     logger.update(
         {
-            # "T-Lemmas number": len(tlemmas),
+            "Lemmas": len(tlemmas),
             "Satisfiable": sat,
             "Total time": total_time,
         }
