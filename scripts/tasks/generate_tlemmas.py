@@ -1,87 +1,191 @@
-from enumerators.solvers.mathsat_total import MathSATTotalEnumerator
-from enumerators.solvers.mathsat_partial_extended import (
-    MathSATExtendedPartialEnumerator,
-)
-from enumerators.solvers.with_partitioning import (
-    WithPartitioningWrapper,
-)
-from enumerators.formula import get_normalized
-from pysmt.shortcuts import read_smtlib, And, write_smtlib
+"""Generate T-lemmas for a single SMT formula."""
 
-import sys
-import os
+from __future__ import annotations
+
+import argparse
 import json
 import time
+from pathlib import Path
+from typing import Any, Literal, get_args
+
+from pysmt.fnode import FNode
+from pysmt.shortcuts import And, is_sat, write_smtlib
+from tasks.atoms import load_problem, normalize_atoms
+from tlemma_enum.formula import get_theory_atoms
+from tlemma_enum.solvers import (
+    DivideByPartialAllSMTStrategy,
+    DivideByProjectedEnumerationStrategy,
+    DivideStrategy,
+    MathSATDivideAndConquerEnumerator,
+    MathSATTotalEnumerator,
+    SMTEnumerator,
+    WithPartitioningWrapper,
+    WithProjectionWrapper,
+)
+from tlemma_enum.walkers.normalizer import NormalizerWalker
+
+DIVIDE_STRATEGIES: dict[str, DivideStrategy] = {
+    "partial": DivideByPartialAllSMTStrategy(),
+    "projection": DivideByProjectedEnumerationStrategy(),
+}
+
+SOLVER = Literal["sequential", "parallel"]
 
 
-def main():
-    if len(sys.argv) != 6:
-        print(
-            "Usage: python3 scripts/tasks/compile_tasks.py <input formula> "
-            "<base output path> <allsmt_processes> <solver> <project t-atoms>"
-        )
-        sys.exit(1)
-
-    # Check base output path exists, otherwise create it
-    if not os.path.exists(sys.argv[2]):
-        os.makedirs(sys.argv[2])
-
-    logger = {}
-    phi = read_smtlib(sys.argv[1])
-
-    # Find project_on_theory_atoms
-    project_tatoms = sys.argv[5].lower() == "true"
-
-    # Create the appropriate solver
-    solver_name = sys.argv[4].lower().strip()
-    if solver_name == "sequential":
-        solver = MathSATTotalEnumerator(
-            project_on_theory_atoms=project_tatoms, computation_logger=logger
-        )
-    elif solver_name == "parallel":
-        solver = MathSATExtendedPartialEnumerator(
-            project_on_theory_atoms=project_tatoms,
-            computation_logger=logger,
-            parallel_procs=int(sys.argv[3]),
-        )
-    elif solver_name == "partition":
-        solver = WithPartitioningWrapper(
-            MathSATExtendedPartialEnumerator(
-                project_on_theory_atoms=project_tatoms,
-                computation_logger=logger,
-                parallel_procs=int(sys.argv[3]),
-            ),
+def create_solver(
+    solver_type: SOLVER,
+    procs: int,
+    projection: bool,
+    partition: bool,
+    divide_strategy: str,
+    partition_on_formula_components: bool,
+    share_tlemmas_between_partitions: bool,
+    logger: dict[str, Any] | None = None,
+) -> SMTEnumerator:
+    """Create and configure an SMT solver for T-lemma enumeration."""
+    if solver_type == "sequential":
+        solver: SMTEnumerator = MathSATTotalEnumerator(
             computation_logger=logger,
         )
     else:
-        raise ValueError("Invalid solver")
+        solver = MathSATDivideAndConquerEnumerator(
+            computation_logger=logger,
+            parallel_procs=procs,
+            divide_strategy=DIVIDE_STRATEGIES[divide_strategy],
+        )
 
-    # Normalize phi
-    phi = get_normalized(phi, solver.get_converter())
+    if projection and not partition:
+        solver = WithProjectionWrapper(solver, computation_logger=logger)
 
-    start = time.time()
-    sat = "unknown"
-    try:
-        sat = solver.check_all_sat(phi)
-    except Exception:
-        print(f"[-] Exception during compilation of {sys.argv[1]}")
-        sys.exit(1)
-    total_time = time.time() - start
+    if partition:
+        solver = WithPartitioningWrapper(
+            solver,
+            partition_on_formula_components=partition_on_formula_components,
+            share_tlemmas_between_partitions=share_tlemmas_between_partitions,
+            computation_logger=logger,
+        )
 
-    # Store T-lemmas
+    return solver
+
+
+def run_enumeration(
+    formula: FNode,
+    atoms: list[FNode],
+    solver: SMTEnumerator,
+    output_dir: Path,
+    logger: dict[str, Any],
+) -> bool:
+    """Run T-lemma enumeration and save results to output_dir."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    norm = NormalizerWalker(solver.get_converter())
+
+    formula = norm.normalize(formula)
+    atoms = normalize_atoms(atoms, norm)
+
+    if logger is not None:
+        logger["Atoms count"] = len(atoms)
+
+    start_time = time.time()
+    sat = solver.check_all_sat(formula, atoms=atoms)
+    # With no theory partitions, the wrapper never checks the Boolean formula.
+    if isinstance(solver, WithPartitioningWrapper) and not get_theory_atoms(atoms):
+        sat = is_sat(formula, solver_name="msat")
+    total_time = time.time() - start_time
+
     tlemmas = solver.get_theory_lemmas()
-    tlemmas_and = And(tlemmas)
+    write_smtlib(And(tlemmas), str(output_dir / "tlemmas.smt2"))
 
-    tlemmas_path = os.path.join(sys.argv[2], "tlemmas.smt2")
-    write_smtlib(tlemmas_and, tlemmas_path)
+    logger.update(
+        {
+            "Lemmas": len(tlemmas),
+            "Satisfiable": sat,
+            "Total time": total_time,
+        }
+    )
 
-    logger["T-Lemmas number"] = len(tlemmas)
-    logger["Satisfiable"] = sat
-    logger["Total time"] = total_time
-
-    log_path = os.path.join(sys.argv[2], "logs.json")
-    with open(log_path, "w") as log_file:
+    with (output_dir / "logs.json").open("w") as log_file:
         json.dump(logger, log_file, indent=4)
+
+    return sat
+
+
+def add_gen_args(parser: argparse.ArgumentParser) -> None:
+    """Add common T-lemma generation arguments to a subparser."""
+    parser.add_argument(
+        "--solver",
+        choices=get_args(SOLVER),
+        default="parallel",
+        help="Solver mode: sequential or parallel (default: parallel)",
+    )
+    parser.add_argument(
+        "--projection",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable projection on theory atoms (default: disabled)",
+    )
+    parser.add_argument(
+        "--partition",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable partitiong wrapper (default: disabled)",
+    )
+    parser.add_argument(
+        "--parallel-divide-strategy",
+        choices=DIVIDE_STRATEGIES.keys(),
+        default="partial",
+        help="Divide strategy for parallel enumeration",
+    )
+    parser.add_argument(
+        "--partition-find-components",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Find relevant formula components when partitioning (default: disabled)",
+    )
+    parser.add_argument(
+        "--partition-share-tlemmas",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Share learned T-lemmas across partitions (default: disabled)",
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate T-lemmas for an SMT formula.")
+
+    parser.add_argument("formula", type=Path, help="Path to the input SMT-LIB formula")
+    parser.add_argument("output_dir", type=Path, help="Base directory for output files")
+    parser.add_argument("procs", type=int, help="Number of parallel processes")
+    parser.add_argument(
+        "--queries-dir",
+        type=Path,
+        default=None,
+        help="Directory of query formulas to add atoms from",
+    )
+    add_gen_args(parser)
+
+    args = parser.parse_args()
+
+    logger: dict = {}
+    formula, atoms = load_problem(args.formula, args.queries_dir)
+
+    solver = create_solver(
+        solver_type=args.solver,
+        procs=args.procs,
+        projection=args.projection,
+        partition=args.partition,
+        divide_strategy=args.parallel_divide_strategy,
+        partition_on_formula_components=args.partition_find_components,
+        share_tlemmas_between_partitions=args.partition_share_tlemmas,
+        logger=logger,
+    )
+
+    run_enumeration(
+        formula=formula,
+        atoms=atoms,
+        solver=solver,
+        output_dir=args.output_dir,
+        logger=logger,
+    )
 
 
 if __name__ == "__main__":

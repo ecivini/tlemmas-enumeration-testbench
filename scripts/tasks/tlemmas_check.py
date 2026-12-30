@@ -3,17 +3,20 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Iterable
 
 from pysmt.fnode import FNode
 from pysmt.oracles import get_logic
 from pysmt.shortcuts import And, Iff, Not, Solver, read_smtlib
-from tabularallsat import TabularAllSATInterface, ParallelWrapper
-from enumerators.formula import get_normalized
-from enumerators.walkers.walker_bool_abstraction import (
+from tasks.atoms import load_problem, normalize_atoms
+from tasks.tabularallsat import ParallelWrapper, TabularAllSATInterface
+from tlemma_enum.formula import get_normalized, get_theory_atoms
+from tlemma_enum.walkers.normalizer import NormalizerWalker
+from tlemma_enum.walkers.walker_bool_abstraction import (
     BooleanAbstractionWalker,
 )
-from enumerators.walkers.walker_refinement import RefinementWalker
+from tlemma_enum.walkers.walker_refinement import RefinementWalker
 
 
 def assert_models_are_tsat(phi: FNode, models: list[Iterable[FNode]]) -> None:
@@ -30,19 +33,17 @@ def assert_models_are_tsat(phi: FNode, models: list[Iterable[FNode]]) -> None:
 def assert_lemmas_are_tvalid(lemmas: list[FNode]):
     with Solver("msat") as check_solver:
         for lemma in lemmas:
-            assert check_solver.is_valid(lemma), "Lemma {} is not valid".format(
-                lemma.serialize()
-            )
+            assert check_solver.is_valid(lemma), "Lemma {} is not valid".format(lemma.serialize())
 
 
 def assert_phi_equiv_phi_and_lemmas(phi: FNode, phi_and_lemmas):
     with Solver("msat") as check_solver:
-        assert check_solver.is_valid(
-            Iff(phi, phi_and_lemmas)
-        ), "Phi and Phi & lemmas are not theory-equivalent"
+        assert check_solver.is_valid(Iff(phi, phi_and_lemmas)), "Phi and Phi & lemmas are not theory-equivalent"
 
 
 def process_raw_tlemmas(raw_tlemmas: FNode) -> list[FNode]:
+    if raw_tlemmas.is_true():
+        return []
     if raw_tlemmas.is_and():
         return list(raw_tlemmas.args())
     elif raw_tlemmas.is_or():
@@ -52,14 +53,19 @@ def process_raw_tlemmas(raw_tlemmas: FNode) -> list[FNode]:
 
 
 def gt_model_count(logs: dict) -> int:
-    return logs["T-DDNNF"]["Total models"]
+    return logs["Total models"]
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Check T-lemmas by running AllSAT on the Boolean abstraction of phi & lemmas, and checking that all refined models are T-satisfying."
+        description=(
+            "Check T-lemmas by running AllSAT on the Boolean abstraction of "
+            "phi & lemmas, and checking that all refined models are "
+            "T-satisfying."
+        )
     )
-    parser.add_argument("input_formula", help="Path to input SMT-LIB formula")
+    parser.add_argument("input_formula", type=Path, help="Path to input SMT-LIB formula")
+    parser.add_argument("--queries-dir", type=Path, help="Directory of query formulas to add atoms from")
     parser.add_argument("base_output_path", help="Base path for output files")
     parser.add_argument(
         "tlemmas_to_check_path",
@@ -91,7 +97,7 @@ def main():
     if not os.path.exists(base_output_path):
         os.makedirs(base_output_path)
 
-    phi = read_smtlib(args.input_formula)
+    phi, atoms = load_problem(args.input_formula, args.queries_dir)
     # Process T-lemmas to check
     tlemmas_path = args.tlemmas_to_check_path
     if not os.path.isfile(tlemmas_path):
@@ -109,35 +115,31 @@ def main():
 
     start_time = time.time()
 
-    normalize_solver = Solver("msat")
-    phi = get_normalized(phi, normalize_solver.converter)
-
-    # ---- Generate lemmas ----
-    print("Generating T-lemmas...")
-    phi_atoms = list(phi.get_atoms())
-
-    # ---- Build Boolean abstraction of phi & lemmas ----
     print("Normalizing T-lemmas...")
-    lemmas = [get_normalized(lemma, normalize_solver.converter) for lemma in tlemmas]
+    with Solver("msat") as normalize_solver:
+        norm = NormalizerWalker(normalize_solver.converter)
+        phi = norm.normalize(phi)
+        theory_atoms = dict.fromkeys(get_theory_atoms(normalize_atoms(atoms, norm)))
+        lemmas = [get_normalized(lemma, normalize_solver.converter) for lemma in tlemmas]
 
     print("building boolean abstraction...")
-    phi_and_lemmas = And(phi, And(lemmas))
+    phi_atoms = phi.get_atoms()
+    phi_and_lemmas = And(phi, *lemmas)
     phi_and_lemmas_atoms = phi_and_lemmas.get_atoms()
-    assert set(phi_atoms) <= phi_and_lemmas_atoms
+    assert phi_atoms <= phi_and_lemmas_atoms
     bool_walker = BooleanAbstractionWalker(atoms=phi_and_lemmas_atoms)
     phi_and_lemmas_abstr = bool_walker.walk(phi_and_lemmas)
     phi_abstr = bool_walker.walk(phi)
-    assert len(phi_abstr.get_atoms()) == len(
-        phi_atoms
-    ), "Abstraction should preserve atoms of phi"
+    assert len(phi_abstr.get_atoms()) == len(phi_atoms), "Abstraction should preserve atoms of phi"
 
-    # NOTE: Some lemmas introduce fresh Skolem variables, which should be existentially quantified for the lemma to
-    # be t-valid.
-    # However, MathSAT does not support quantifiers, and will flag these lemmas as non t-valid.
-    # Anyway, these new variables only appear in fresh atoms, which are later existentially quantified, so that
-    # correctness is preserved.
-    # It seems the only case this happens is with arrays (e.g. extensionality lemma), so we skip the following checks
-    # in that case.
+    # NOTE: Some lemmas introduce fresh Skolem variables, which should be
+    # existentially quantified for the lemma to be t-valid.
+    # However, MathSAT does not support quantifiers, and will flag these lemmas
+    # as non t-valid.
+    # Anyway, these new variables only appear in fresh atoms, which are later
+    # existentially quantified, so that correctness is preserved.
+    # It seems the only case this happens is with arrays (e.g. extensionality
+    # lemma), so we skip the following checks in that case.
     if not get_logic(phi).theory.arrays:
         assert_lemmas_are_tvalid(lemmas)
         # assert_phi_equiv_phi_and_lemmas(phi, phi_and_lemmas)
@@ -153,17 +155,11 @@ def main():
     # Check phi_and_lemmas is t-reduced
     print("Refining Boolean abstraction ...")
     # enumerate projected on theory atoms, as T-satisfiability only depends on them
-    theory_atoms = [atom for atom in phi_atoms if atom.is_theory_relation()]
     theory_atoms_abstr = [bool_walker.walk(atom) for atom in theory_atoms]
     refinement_walker = RefinementWalker(abstraction=bool_walker.abstraction)
     refined_models = [
-        [
-            refinement_walker.walk(lit)
-            for lit in [atom if value else Not(atom) for atom, value in model.items()]
-        ]
-        for model in solver_abstr.projected_allsat(
-            phi_and_lemmas_abstr, theory_atoms_abstr, total=True
-        )
+        [refinement_walker.walk(lit) for lit in [atom if value else Not(atom) for atom, value in model.items()]]
+        for model in solver_abstr.projected_allsat(phi_and_lemmas_abstr, theory_atoms_abstr)
     ]
 
     assert_models_are_tsat(phi, refined_models)
@@ -171,14 +167,14 @@ def main():
     if gt_logs is not None:
         refined_models_count = len(refined_models)
         gt_count = gt_model_count(gt_logs)
-        assert (
-            refined_models_count == gt_count
-        ), f"Refined models number should match ground truth: {refined_models_count} vs {gt_count}"
+        assert refined_models_count == gt_count, (
+            f"Refined models number should match ground truth: {refined_models_count} vs {gt_count}"
+        )
 
     logger["T-LEMMAS CHECK"] = {}
     logger["T-LEMMAS CHECK"]["Total time"] = time.time() - start_time
 
-    log_path = os.path.join(sys.argv[2], "logs.json")
+    log_path = os.path.join(base_output_path, "logs.json")
     with open(log_path, "w") as log_file:
         json.dump(logger, log_file, indent=4)
 

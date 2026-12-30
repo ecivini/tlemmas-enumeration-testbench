@@ -1,385 +1,287 @@
+from __future__ import annotations
+
+import argparse
 import json
 import os
-import random
 import resource
+import signal
 import subprocess
-import sys
 import time
+from functools import partial
 from multiprocessing import Pool
-from typing import Generator, Tuple
+from pathlib import Path
+from typing import Callable
 
-import psutil
 import yaml
+from natsort import natsorted
+from tasks.generate_tlemmas import add_gen_args
 
-###############################################################################
-
-CONFIG_FILE = "config.yaml"
-
-TASK_TLEMMAS = "tlemmas"
-TASK_TLEMMAS_WITH_PROJECTION = "tlemmas_proj"
-TASK_TLEMMAS_CHECK = "tlemmas_check"
-ALLOWED_TASKS = [
-    TASK_TLEMMAS,
-    TASK_TLEMMAS_WITH_PROJECTION,
-    TASK_TLEMMAS_CHECK,
-]
-TLEMMAS_RELATED_TASKS = [
-    TASK_TLEMMAS,
-    TASK_TLEMMAS_WITH_PROJECTION,
-    TASK_TLEMMAS_CHECK,
-]
-
-###############################################################################
+# Track active subprocesses per worker for cleanup on SIGTERM
+_active_procs: list[subprocess.Popen] = []
 
 
-def get_config():
-    """
-    Reads and loads the current configuration from the default
-    configuration file.
-    """
-    config = None
-
-    with open(CONFIG_FILE, "r") as config_file:
-        config = yaml.safe_load(config_file)
-
-    return config
-
-
-def set_memory_limit(memory_limit: int):
-    """
-    Sets the memory limit for a subprocess.
-    The memory limit is given in MB.
-    """
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    memory_limit_bytes = memory_limit * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (memory_limit_bytes, hard))
-
-
-def check_ext(file_path: str, ext: str = ".smt2") -> bool:
-    """
-    Checks if the given file has the specified extension.
-    """
-    _, fext = os.path.splitext(file_path)
-    return fext == ext
-
-
-def computed_selector_for_compilation(files: list[str], task: str) -> bool:
-    """
-    Selector function to determine if a benchmark has already been computed
-    for compilation task. A benchmark is considered computed if there is a
-    file named "logs.json" in its result directory.
-    """
-    if task not in [TASK_TLEMMAS]:
-        return False
-
-    return "logs.json" in files
-
-
-###############################################################################
-
-
-def get_test_cases(
-    paths: list[str], already_computed: list[str]
-) -> Generator[str, None, None]:
-    """
-    Yields all test cases found in the given paths that have not been
-    already computed.
-    """
-    for path in paths:
-        if os.path.isfile(path):
-            name = path.split(os.sep)[-1]
-            if check_ext(path) and name not in already_computed:
-                yield path
-            else:
-                print("[-] Skipping test case:", path)
-
-        for root, _, files in os.walk(path):
-            for file_path in files:
-                test_case = os.path.join(root, file_path)
-
-                if check_ext(test_case) and file_path not in already_computed:
-                    yield test_case
-                else:
-                    print("[-] Skipping test case:", test_case)
-
-
-def get_computed_tlemmas(path: str) -> dict[str, str]:
-    tlemmas = {}
-    print(f"[+] Searching for computed tlemmas in {path}...")
-    for root, _, files in os.walk(path):
-        for file_path in files:
-            tlemma = os.path.join(root, file_path)
-
-            if check_ext(tlemma):
-                print(f"[+] Found computed tlemma: {tlemma}")
-                key = (
-                    root.replace(path, "")
-                    .replace("data/benchmark/", "")
-                    .replace("/randgen", "")
-                    .replace("/ldd_randgen", "")
-                )
-                tlemmas[key] = tlemma
-            else:
-                print("[-] Skipping tlemma:", tlemma)
-    return tlemmas
-
-
-def get_already_computed_benchmarks(base_path: str, task: str) -> list[str]:
-    """
-    Returns a list of already computed benchmarks in the given base path.
-    """
-    computed = []
-    for root, _, files in os.walk(base_path):
-        if computed_selector_for_compilation(files, task):
-            # Remove the result path and add .smt2 extension
-            problem_path = root.split(os.sep)[-1] + ".smt2"
-            computed.append(problem_path)
-
-    print(f"[+] Found {len(computed)} already computed benchmarks")
-
-    return computed
-
-
-def run_with_timeout_and_kill_children(
-    command: list[str], timeout: float, memory_limit: int
-) -> Tuple[int, str]:
-    proc = subprocess.Popen(
-        command,
-        preexec_fn=set_memory_limit(memory_limit),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        env=os.environ.copy(),
-    )
-    try:
-        print(
-            f"\t[+] Running command: {' '.join(command)} with timeout {timeout}s and memory limit {memory_limit}MB"
-        )
-        proc.wait(timeout=timeout + 2)
-        stderr = proc.stderr
-        if stderr is None:
-            print(f"\t[-] No stderr captured for command: {' '.join(command)}")
-        return proc.returncode, proc.stderr.read().decode("utf-8")
-    except subprocess.TimeoutExpired as e:
-        print(
-            f"\t[-] Timeout expired for command: {' '.join(command)}. Killing process and children..."
-        )
-        parent = psutil.Process(proc.pid)
-        for child in parent.children(recursive=True):
-            try:
-                child.kill()
-            except psutil.NoSuchProcess:
-                continue
+def _worker_sigterm_handler(signum: int, frame) -> None:
+    """Kill all active subprocesses when the pool is terminated."""
+    for proc in _active_procs:
         try:
-            parent.kill()
-            parent.wait()
-        except psutil.NoSuchProcess:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
             pass
 
-        raise e
+
+def init_worker() -> None:
+    """Initialize a worker process: ignore SIGINT, cleanup on SIGTERM."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, _worker_sigterm_handler)
 
 
-def generate_tlemmas_task(data: dict) -> tuple:
-    """
-    Generates T-lemmas for a given SMT formula using the dedicated script.
-    Returns a tuple (succeeded: bool, test_case: str, error_message: str)
-    """
-    generation_succeeded = True
-    error_message = ""
-    try:
-        print(f"[+] Generating T-lemmas for formula {data['formula_path']}...")
-        command = (
-            f"python3 scripts/tasks/generate_tlemmas.py {data['formula_path']} "
-            f"{data['base_output_path']} {data['allsmt_processes']} "
-            f"{data['solver']} {data['project_atoms']}"
-        )
-        command = command.split(" ")
-        return_code, error = run_with_timeout_and_kill_children(
-            command, data["timeout"], data["memory_limit"]
-        )
-        if return_code != 0:
-            print(f"[-] Error during generation of {data['formula_path']}:", error)
-            generation_succeeded = False
-            error_message = error
-        else:
-            print(f"[+] Successfully generated {data['formula_path']}")
-    except subprocess.TimeoutExpired:
-        print(f"\t[-] Timeout during generation of {data['formula_path']}")
-        generation_succeeded = False
-        error_message = "timeout"
-    except Exception as e:
-        print(f"[-] Exception during generation of {data['formula_path']}: {e}")
-        generation_succeeded = False
-        error_message = str(e)
-
-    return generation_succeeded, data["formula_path"], error_message
+class Config:
+    def __init__(self, path: Path | str = "config.yaml"):
+        raw = yaml.safe_load(Path(path).read_text())
+        self.benchmarks: list[str] = raw["benchmarks"]
+        self.results = Path(raw["results"])
+        self.processes = int(raw["processes"])
+        self.allsmt_processes = str(raw["allsmt_processes"])
+        self.timeout = int(raw["timeout"])
+        self.memory_bytes = int(raw["memory"]) * 1024 * 1024
+        self.tlemmas_dir = Path(raw["tlemmas_dir"]) if raw["tlemmas_dir"] else None
+        self.gt_tlemmas_dir = Path(raw["gt_tlemmas_dir"]) if raw["gt_tlemmas_dir"] else None
+        self.check_workers = str(raw["tlemmas_check_parallel_workers"])
+        self.check_proj_vars = str(raw["tlemmas_check_num_projected_vars_per_partial_model"])
 
 
-def tlemmas_check_task(data: dict) -> tuple:
-    """
-    Checks the correctness of the generated tlemmas for a given set of formulas.
-    Returns a tuple (succeeded: bool, test_case: str, error_message: str)
-    """
-    test_succeeded = True
-    error_message = ""
+def run_cmd(command: list[str], timeout: int, mem_bytes: int) -> tuple[int, str]:
+    """Runs a subprocess with memory limits and timeout."""
 
-    gt_tlemmas_path = data["gt_tlemmas_path"]
-    gt_tlemmas_logs_path = ""
-    if gt_tlemmas_path is not None:
-        gt_tlemmas_dir = os.path.dirname(gt_tlemmas_path)
-        gt_tlemmas_logs_path = os.path.join(gt_tlemmas_dir, "logs.json")
+    def preexec():
+        os.setsid()
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, hard))
+
+    print(f"\t[+] {' '.join(command)}")
+    proc = subprocess.Popen(command, preexec_fn=preexec, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    _active_procs.append(proc)
 
     try:
-        print(f"[+] Testing t-lemmas for formula {data['formula_path']}...")
-        command = (
-            f"python3 scripts/tasks/tlemmas_check.py {data['formula_path']} "
-            f"{data['base_output_path']} {data['tlemmas_path']} "
-            f"{data['tlemmas_check_parallel_workers']} "
-            f"{data['tlemmas_check_num_projected_vars_per_partial_model']} "
-            f"{gt_tlemmas_logs_path}"
-        )
-        command = command.split(" ")
-        return_code, error = run_with_timeout_and_kill_children(
-            command, data["timeout"], data["memory_limit"]
-        )
-        if return_code != 0:
-            print(f"[-] Error during tlemmas check of {data['formula_path']}:", error)
-            test_succeeded = False
-            error_message = error
-        else:
-            print(f"[+] Successfully checked {data['formula_path']}")
+        _, stderr = proc.communicate(timeout=timeout + 2)
+        return proc.returncode, stderr.decode()
     except subprocess.TimeoutExpired:
-        print(f"\t[-] Timeout during tlemmas check of {data['formula_path']}")
-        test_succeeded = False
-        error_message = "timeout"
+        os.killpg(proc.pid, signal.SIGKILL)
+        return -1, "timeout"
     except Exception as e:
-        print(f"[-] Exception during tlemmas check of {data['formula_path']}: {e}")
-        test_succeeded = False
-        error_message = str(e)
+        os.killpg(proc.pid, signal.SIGKILL)
+        return -1, f"exception: {e}"
+    finally:
+        _active_procs.remove(proc)
 
-    return test_succeeded, data["formula_path"], error_message
+
+def execute_task(command: list[str], formula: Path, config: Config) -> tuple[Path, str | None]:
+    """Shared wrapper to execute a command and handle errors safely."""
+    try:
+        rc, stderr = run_cmd(command, config.timeout, config.memory_bytes)
+        if rc != 0:
+            print(f"[-] Failed ({formula}): {stderr.strip()}")
+            return formula, stderr.strip()
+
+        if stderr:
+            print(f"[!] Stderr ({formula}): {stderr.strip()}")
+
+        print(f"[+] Done: {formula}")
+        return formula, None
+    except Exception as e:
+        print(f"[-] Exception ({formula}): {e}")
+        return formula, str(e)
 
 
-def find_associated(
-    benchmark: str, map: dict[str, str], for_nnf: bool = False
-) -> str | None:
-    if for_nnf:
-        for key in map.keys():
-            pieces = key.split("/")
-            # sanity
-            if "ldd_" in benchmark and "ldd_" not in key:
+def task_gen(
+    item: tuple[Path, Path, Path | None],
+    config: Config,
+    output_dir: Path,
+    args: argparse.Namespace,
+) -> tuple[Path, str | None]:
+    """Execute T-lemma generation for a formula, optionally with queries."""
+    formula, benchmark_root, queries_dir = item
+    print(f"[+] Generating T-lemmas: {formula}")
+
+    rel = formula.parent.relative_to(benchmark_root)
+    cmd = [
+        "python3",
+        "scripts/tasks/generate_tlemmas.py",
+        str(formula),
+        str(output_dir / rel),
+        config.allsmt_processes,
+    ]
+    if queries_dir is not None:
+        cmd.extend(["--queries-dir", str(queries_dir)])
+
+    cmd.extend(["--solver", args.solver])
+    cmd.append(f"--{'' if args.projection else 'no-'}projection")
+    cmd.append(f"--{'' if args.partition else 'no-'}partition")
+    cmd.append(f"--{'' if args.partition_find_components else 'no-'}partition-find-components")
+    cmd.append(f"--{'' if args.partition_share_tlemmas else 'no-'}partition-share-tlemmas")
+
+    if args.solver == "parallel":
+        cmd.extend(["--parallel-divide-strategy", args.parallel_divide_strategy])
+
+    return execute_task(cmd, formula, config)
+
+
+def task_check(
+    item: tuple[Path, Path, Path | None],
+    config: Config,
+    output_dir: Path,
+    tlemmas: dict[str, Path],
+    gt_tlemmas: dict[str, Path],
+) -> tuple[Path, str | None]:
+    formula, benchmark_root, queries_dir = item
+    print(f"[+] Checking T-lemmas: {formula}")
+
+    instance_id = formula.parent.relative_to(benchmark_root)
+    instance_key = instance_id.as_posix()
+    t_path = tlemmas.get(instance_key)
+    if t_path is None:
+        return formula, f"missing T-lemmas for {instance_key}"
+
+    gt_path = gt_tlemmas.get(instance_key)
+    gt_logs = str(gt_path.parent / "logs.json") if gt_path else ""
+
+    cmd = [
+        "python3",
+        "scripts/tasks/tlemmas_check.py",
+        str(formula),
+        str(output_dir / instance_id),
+        str(t_path),
+        config.check_workers,
+        config.check_proj_vars,
+        gt_logs,
+    ]
+    if queries_dir is not None:
+        cmd.extend(["--queries-dir", str(queries_dir)])
+    return execute_task(cmd, formula, config)
+
+
+def _problem_file_filter(path: Path) -> bool:
+    return path.name == "problem.smt2"
+
+
+def _default_output_path(f: Path, p: Path, out: Path) -> Path:
+    return out / f.parent.relative_to(p)
+
+
+def _queries_dir_for(formula: Path) -> Path | None:
+    queries_dir = formula.parent / "queries"
+    return queries_dir if queries_dir.is_dir() else None
+
+
+def get_pending_items(
+    paths: list[str],
+    output_dir: Path,
+    file_filter: Callable[[Path], bool] = _problem_file_filter,
+    output_path_fn: Callable[[Path, Path, Path], Path] = _default_output_path,
+) -> list[tuple[Path, Path]]:
+    """Discover pending migrated problem.smt2 files under benchmark paths.
+
+    Args:
+        paths: Benchmark directories to scan.
+        output_dir: Output directory for checking already-computed items.
+        file_filter: Predicate applied to each .smt2 file; only matching files are kept.
+        output_path_fn: Computes the output path for skip checking.
+    Returns:
+        List of (formula, benchmark_root) tuples.
+    """
+    skip = {p.parent for p in output_dir.rglob("logs.json")}
+    items: list[tuple[Path, Path]] = []
+
+    for root in paths:
+        p = Path(root)
+        for f in p.rglob("problem.smt2"):
+            if not file_filter(f):
                 continue
-            if pieces[-1] in benchmark:
-                return map[key]
+            out_path = output_path_fn(f, p, output_dir)
+            if out_path in skip:
+                print(f"[-] Skipping already computed: {f}")
+                continue
+            items.append((f, p))
+
+    items = natsorted(items)
+    return items
+
+
+def index_tlemmas(base: Path | None) -> dict[str, Path]:
+    """Creates a normalized index of t-lemmas for fast matching."""
+    if base is None or not base.is_dir():
+        return {}
+
+    index = {}
+    for p in base.rglob("tlemmas.smt2"):
+        key = p.parent.relative_to(base).as_posix()
+        index[key] = p
+        print(f"[+] Indexed tlemma: {p}")
+    return index
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="benchmark_controller.py")
+    parser.add_argument("test_name", help="Output subdirectory name.")
+    sub = parser.add_subparsers(dest="task", required=True)
+
+    gen = sub.add_parser("tlemmas_gen", help="Generate T-lemmas.")
+    add_gen_args(gen)
+
+    sub.add_parser("tlemmas_check", help="Check T-lemma correctness.")
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    config = Config()
+
+    output_dir = config.results / args.test_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    raw = get_pending_items(config.benchmarks, output_dir)
+    items = [(f, root, _queries_dir_for(f)) for f, root in raw]
+    worker: Callable
+
+    if args.task == "tlemmas_gen":
+        worker = partial(task_gen, config=config, output_dir=output_dir, args=args)
     else:
-        for key in map.keys():
-            if key in benchmark:
-                return map[key]
-    return None
-
-
-def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ALLOWED_TASKS:
-        print(
-            "Usage: python3 scripts/benchmark_controller.py "
-            "<tlemmas|compile|query> <test_name> <optional:sequential|parallel|partition>"
+        tlemmas = index_tlemmas(config.tlemmas_dir)
+        gt_tlemmas = index_tlemmas(config.gt_tlemmas_dir)
+        worker = partial(
+            task_check,
+            config=config,
+            output_dir=output_dir,
+            tlemmas=tlemmas,
+            gt_tlemmas=gt_tlemmas,
         )
-        sys.exit(1)
-    selected_task = sys.argv[1]
-    test_name = sys.argv[2]
 
-    config = get_config()
+    if not items:
+        print("[+] All benchmarks already computed.")
+        return
 
-    # Get solver type
-    solver = "parallel"  # parallel by default
-    if len(sys.argv) >= 4:
-        name = sys.argv[3].lower().strip()
-        if name == "sequential":
-            solver = "sequential"
-        elif name == "partition":
-            solver = "partition"
-        elif name == "parallel":
-            solver = "parallel"
-        else:
-            raise ValueError("Unknown solver type")
+    start_time = time.time()
+    errors = {}
 
-    # Create output file
-    base_path = config["results"]
-    if not os.path.exists(base_path):
-        os.makedirs(base_path)
+    with Pool(processes=config.processes, initializer=init_worker) as pool:
+        try:
+            for item, error in pool.imap_unordered(worker, items):
+                if error:
+                    errors[str(item)] = error
+        except KeyboardInterrupt:
+            print("\n[-] Interrupted, terminating workers...")
+            pool.terminate()
+            pool.join()
+            return
 
-    output_base_path = os.path.join(base_path, test_name)
-    if not os.path.exists(output_base_path):
-        os.makedirs(output_base_path)
+    if errors:
+        (output_dir / "errors.json").write_text(json.dumps(errors, indent=4))
 
-    already_computed = get_already_computed_benchmarks(output_base_path, selected_task)
-
-    processes = int(config["processes"])
-    allsmt_processes = int(config["allsmt_processes"])
-
-    computed_tlemmas = {}
-    gt_tlemmas = {}
-    if selected_task == TASK_TLEMMAS_CHECK:
-        tlemmas_base_path = config["tlemmas_dir"]
-        computed_tlemmas = get_computed_tlemmas(tlemmas_base_path)
-
-        gt_tlemmas_path = config["gt_tlemmas_dir"]
-        if os.path.isdir(gt_tlemmas_path):
-            gt_tlemmas = get_computed_tlemmas(gt_tlemmas_path)
-
-    # Run tests
-    datas = []
-    for test_case in get_test_cases(config["benchmarks"], already_computed):
-        # remove .smt2
-        output_path = os.path.join(output_base_path, test_case)[:-5]
-        data = {
-            "timeout": int(config["timeout"]),
-            "memory_limit": config["memory"],
-            "formula_path": test_case,
-            "base_output_path": output_path,
-            "allsmt_processes": allsmt_processes,
-            "generate_tlemmas_only": selected_task in TLEMMAS_RELATED_TASKS,
-            "tlemmas_path": find_associated(test_case, computed_tlemmas),
-            "project_atoms": selected_task == TASK_TLEMMAS_WITH_PROJECTION,
-            "solver": solver,
-            "task": selected_task,
-            "gt_tlemmas_path": find_associated(test_case, gt_tlemmas),
-            "tlemmas_check_parallel_workers": int(
-                config["tlemmas_check_parallel_workers"]
-            ),
-            "tlemmas_check_num_projected_vars_per_partial_model": int(
-                config["tlemmas_check_num_projected_vars_per_partial_model"]
-            ),
-        }
-        datas.append(data)
-
-    task_fn = None
-    if selected_task in [TASK_TLEMMAS, TASK_TLEMMAS_WITH_PROJECTION]:
-        task_fn = generate_tlemmas_task
-    elif selected_task == TASK_TLEMMAS_CHECK:
-        task_fn = tlemmas_check_task
-    else:
-        print("[-] Query task not implemented yet")
-        sys.exit(1)
-
-    random.shuffle(datas)
-
-    start_ts = time.time()
-    errored_cases = {}
-    with Pool(processes=processes) as pool:
-        for succeeded, test_case, error in pool.imap_unordered(task_fn, datas):
-            if not succeeded:
-                errored_cases[test_case] = error
-
-    if errored_cases:
-        errors_file_path = os.path.join(output_base_path, "errors.json")
-        with open(errors_file_path, "w+") as errors_file:
-            json.dump(errored_cases, errors_file, indent=4)
-
-    total_time = time.time() - start_ts
-    print(f"[+] Benchmark completed in {total_time:.2f} seconds")
-
-
-###############################################################################
+    total_time = time.time() - start_time
+    n_for = len(items)
+    n_err = len(errors)
+    print(f"\n[+] Completed {n_for} jobs in {total_time:.2f}s ({n_err} errors)")
 
 
 if __name__ == "__main__":
