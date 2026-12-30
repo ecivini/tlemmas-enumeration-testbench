@@ -45,13 +45,9 @@ class Config:
         self.timeout = int(raw["timeout"])
         self.memory_bytes = int(raw["memory"]) * 1024 * 1024
         self.tlemmas_dir = Path(raw["tlemmas_dir"]) if raw["tlemmas_dir"] else None
-        self.gt_tlemmas_dir = (
-            Path(raw["gt_tlemmas_dir"]) if raw["gt_tlemmas_dir"] else None
-        )
+        self.gt_tlemmas_dir = Path(raw["gt_tlemmas_dir"]) if raw["gt_tlemmas_dir"] else None
         self.check_workers = str(raw["tlemmas_check_parallel_workers"])
-        self.check_proj_vars = str(
-            raw["tlemmas_check_num_projected_vars_per_partial_model"]
-        )
+        self.check_proj_vars = str(raw["tlemmas_check_num_projected_vars_per_partial_model"])
 
 
 def run_cmd(command: list[str], timeout: int, mem_bytes: int) -> tuple[int, str]:
@@ -63,9 +59,7 @@ def run_cmd(command: list[str], timeout: int, mem_bytes: int) -> tuple[int, str]
         resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, hard))
 
     print(f"\t[+] {' '.join(command)}")
-    proc = subprocess.Popen(
-        command, preexec_fn=preexec, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-    )
+    proc = subprocess.Popen(command, preexec_fn=preexec, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     _active_procs.append(proc)
 
     try:
@@ -81,9 +75,7 @@ def run_cmd(command: list[str], timeout: int, mem_bytes: int) -> tuple[int, str]
         _active_procs.remove(proc)
 
 
-def execute_task(
-    command: list[str], formula: Path, config: Config
-) -> tuple[Path, str | None]:
+def execute_task(command: list[str], formula: Path, config: Config) -> tuple[Path, str | None]:
     """Shared wrapper to execute a command and handle errors safely."""
     try:
         rc, stderr = run_cmd(command, config.timeout, config.memory_bytes)
@@ -125,12 +117,8 @@ def task_gen(
     cmd.extend(["--solver", args.solver])
     cmd.append(f"--{'' if args.projection else 'no-'}projection")
     cmd.append(f"--{'' if args.partition else 'no-'}partition")
-    cmd.append(
-        f"--{'' if args.partition_find_components else 'no-'}partition-find-components"
-    )
-    cmd.append(
-        f"--{'' if args.partition_share_tlemmas else 'no-'}partition-share-tlemmas"
-    )
+    cmd.append(f"--{'' if args.partition_find_components else 'no-'}partition-find-components")
+    cmd.append(f"--{'' if args.partition_share_tlemmas else 'no-'}partition-share-tlemmas")
 
     if args.solver == "parallel":
         cmd.extend(["--parallel-divide-strategy", args.parallel_divide_strategy])

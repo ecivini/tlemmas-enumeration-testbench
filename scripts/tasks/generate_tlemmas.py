@@ -150,9 +150,7 @@ def add_gen_args(parser: argparse.ArgumentParser) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Generate T-lemmas for an SMT formula."
-    )
+    parser = argparse.ArgumentParser(description="Generate T-lemmas for an SMT formula.")
 
     parser.add_argument("formula", type=Path, help="Path to the input SMT-LIB formula")
     parser.add_argument("output_dir", type=Path, help="Base directory for output files")

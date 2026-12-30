@@ -30,16 +30,12 @@ def assert_models_are_tsat(phi: FNode, models: list[Iterable[FNode]]) -> None:
 def assert_lemmas_are_tvalid(lemmas: list[FNode]):
     with Solver("msat") as check_solver:
         for lemma in lemmas:
-            assert check_solver.is_valid(lemma), "Lemma {} is not valid".format(
-                lemma.serialize()
-            )
+            assert check_solver.is_valid(lemma), "Lemma {} is not valid".format(lemma.serialize())
 
 
 def assert_phi_equiv_phi_and_lemmas(phi: FNode, phi_and_lemmas):
     with Solver("msat") as check_solver:
-        assert check_solver.is_valid(
-            Iff(phi, phi_and_lemmas)
-        ), "Phi and Phi & lemmas are not theory-equivalent"
+        assert check_solver.is_valid(Iff(phi, phi_and_lemmas)), "Phi and Phi & lemmas are not theory-equivalent"
 
 
 def process_raw_tlemmas(raw_tlemmas: FNode) -> list[FNode]:
@@ -131,9 +127,7 @@ def main():
     bool_walker = BooleanAbstractionWalker(atoms=phi_and_lemmas_atoms)
     phi_and_lemmas_abstr = bool_walker.walk(phi_and_lemmas)
     phi_abstr = bool_walker.walk(phi)
-    assert len(phi_abstr.get_atoms()) == len(
-        phi_atoms
-    ), "Abstraction should preserve atoms of phi"
+    assert len(phi_abstr.get_atoms()) == len(phi_atoms), "Abstraction should preserve atoms of phi"
 
     # NOTE: Some lemmas introduce fresh Skolem variables, which should be
     # existentially quantified for the lemma to be t-valid.
@@ -162,13 +156,8 @@ def main():
     theory_atoms_abstr = [bool_walker.walk(atom) for atom in theory_atoms]
     refinement_walker = RefinementWalker(abstraction=bool_walker.abstraction)
     refined_models = [
-        [
-            refinement_walker.walk(lit)
-            for lit in [atom if value else Not(atom) for atom, value in model.items()]
-        ]
-        for model in solver_abstr.projected_allsat(
-            phi_and_lemmas_abstr, theory_atoms_abstr, total=True
-        )
+        [refinement_walker.walk(lit) for lit in [atom if value else Not(atom) for atom, value in model.items()]]
+        for model in solver_abstr.projected_allsat(phi_and_lemmas_abstr, theory_atoms_abstr, total=True)
     ]
 
     assert_models_are_tsat(phi, refined_models)
@@ -176,11 +165,8 @@ def main():
     if gt_logs is not None:
         refined_models_count = len(refined_models)
         gt_count = gt_model_count(gt_logs)
-        assert (
-            refined_models_count == gt_count
-        ), (
-            "Refined models number should match ground truth: "
-            f"{refined_models_count} vs {gt_count}"
+        assert refined_models_count == gt_count, (
+            f"Refined models number should match ground truth: {refined_models_count} vs {gt_count}"
         )
 
     logger["T-LEMMAS CHECK"] = {}

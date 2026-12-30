@@ -119,10 +119,7 @@ def _align_common_keys(
     for dataset in datasets[1:]:
         common_keys &= set(dataset)
 
-    return [
-        {problem: dataset[problem] for problem in sorted(common_keys)}
-        for dataset in datasets
-    ]
+    return [{problem: dataset[problem] for problem in sorted(common_keys)} for dataset in datasets]
 
 
 def _pairwise_common_value_max(datasets: Sequence[dict[str, float]]) -> float | None:
@@ -163,9 +160,7 @@ def _add_diagonal_guides(
     }
 
     def to_axes_x(value: float) -> float:
-        return ax.transAxes.inverted().transform(
-            ax.transData.transform((value, 0.0))
-        )[0]
+        return ax.transAxes.inverted().transform(ax.transData.transform((value, 0.0)))[0]
 
     ax.plot(
         [0.0, 1.0],
@@ -231,20 +226,12 @@ def _set_matching_axis_limits_and_ticks(
         tick_labels = tick_labels[: len(ticks)]
     elif integer_ticks:
         locator = ticker.MaxNLocator(integer=True)
-        ticks = [
-            tick
-            for tick in locator.tick_values(plot_min, axis_max)
-            if plot_min <= tick <= axis_max
-        ]
+        ticks = [tick for tick in locator.tick_values(plot_min, axis_max) if plot_min <= tick <= axis_max]
         ticks = omit_top_tick_if_too_high(ticks)
         tick_labels = [f"{tick:g}" for tick in ticks]
     else:
         locator = ticker.MaxNLocator(nbins="auto")
-        ticks = [
-            tick
-            for tick in locator.tick_values(plot_min, axis_max)
-            if plot_min <= tick <= axis_max
-        ]
+        ticks = [tick for tick in locator.tick_values(plot_min, axis_max) if plot_min <= tick <= axis_max]
         tick_labels = [f"{tick:g}" for tick in ticks]
 
     ax.set_xticks(ticks)
@@ -434,9 +421,7 @@ def plot_all_pairs(
     lemma_count_axis_max = max(lemma_count_max or 1.0, 1.0) * 1.1
 
     median_size_max = _pairwise_common_value_max(median_sizes)
-    median_size_axis_max = (
-        max(median_size_max, 1.0) * 1.1 if median_size_max is not None else None
-    )
+    median_size_axis_max = max(median_size_max, 1.0) * 1.1 if median_size_max is not None else None
 
     for i, j in itertools.combinations(range(len(labels)), 2):
         left_label = labels[i]
@@ -491,29 +476,19 @@ def print_method_stats(
     print("\nMethod stats:")
     for label, data in zip(labels, aligned_times, strict=True):
         timeouts = sum(value >= timeout for value in data.values())
-        below = sum(
-            value <= lower_threshold for value in data.values() if value < timeout
-        )
-        print(
-            f"{label}: problems: {total} | timeouts: {timeouts} "
-            f"| below {lower_threshold} sec: {below}"
-        )
+        below = sum(value <= lower_threshold for value in data.values() if value < timeout)
+        print(f"{label}: problems: {total} | timeouts: {timeouts} | below {lower_threshold} sec: {below}")
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Compare standardized T-lemma generation results across runs."
-    )
+    parser = argparse.ArgumentParser(description="Compare standardized T-lemma generation results across runs.")
     parser.add_argument(
         "--data",
         nargs=3,
         action="append",
         required=True,
         metavar=("DIR", "LABEL", "COLOR"),
-        help=(
-            "A standardized results directory, its label, and a Matplotlib "
-            "cactus color (repeatable)."
-        ),
+        help=("A standardized results directory, its label, and a Matplotlib cactus color (repeatable)."),
     )
     parser.add_argument("--out-dir", type=Path, default=Path("."))
     parser.add_argument(
@@ -526,8 +501,7 @@ def _parse_args() -> argparse.Namespace:
         "--lemma-stats",
         action="store_true",
         help=(
-            "Plot precomputed median T-lemma size from logs.json. "
-            "Run scripts/plots/precompute_tlemma_stats.py first."
+            "Plot precomputed median T-lemma size from logs.json. Run scripts/plots/precompute_tlemma_stats.py first."
         ),
     )
     args = parser.parse_args()
@@ -535,10 +509,7 @@ def _parse_args() -> argparse.Namespace:
         parser.error("At least 2 datasets are required")
     for _, label, color in args.data:
         if not matplotlib.colors.is_color_like(color):
-            parser.error(
-                f"Invalid color {color!r} for dataset {label!r}; "
-                "expected a Matplotlib color"
-            )
+            parser.error(f"Invalid color {color!r} for dataset {label!r}; expected a Matplotlib color")
     return args
 
 
@@ -563,9 +534,7 @@ def main() -> None:
         median_sizes.append(run_median_sizes)
 
     cactus_times = _align_common_keys(times)
-    cactus_figsize = (
-        (5.35, 5) if args.out_dir.name == "numeric-planning-canonical" else (5, 5)
-    )
+    cactus_figsize = (5.35, 5) if args.out_dir.name == "numeric-planning-canonical" else (5, 5)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     plot_all_pairs(
@@ -577,10 +546,7 @@ def main() -> None:
         out_dir=args.out_dir,
     )
     create_cactus_plot(
-        [
-            (cactus_times[i], labels[i], colors[i])
-            for i in range(len(labels))
-        ],
+        [(cactus_times[i], labels[i], colors[i]) for i in range(len(labels))],
         timeout=args.timeout,
         out_path=args.out_dir / "cactus_all_methods.pdf",
         legend_out_path=args.out_dir / "cactus_all_methods_legend.pdf",

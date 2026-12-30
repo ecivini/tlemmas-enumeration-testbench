@@ -80,9 +80,7 @@ def has_stats(logs: dict[str, Any]) -> bool:
     return TLEMMAS_AVG_SIZE_KEY in logs and TLEMMAS_MEDIAN_SIZE_KEY in logs
 
 
-def process_logs_path(
-    logs_path: Path, write: bool, force: bool, report: Report
-) -> None:
+def process_logs_path(logs_path: Path, write: bool, force: bool, report: Report) -> None:
     report.seen += 1
     try:
         logs = json.loads(logs_path.read_text())
@@ -142,10 +140,7 @@ def process_results_root(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=(
-            "Parse generated T-lemma SMT-LIB files and write size statistics "
-            "to each neighboring logs.json."
-        )
+        description=("Parse generated T-lemma SMT-LIB files and write size statistics to each neighboring logs.json.")
     )
     parser.add_argument(
         "results_root",

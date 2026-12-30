@@ -42,9 +42,7 @@ class TabularAllSATInterface(ProjectedModelEnumerator):
     def __init__(self, ta_bin: str):
         # check that the binary exists and is executable
         if not (os.path.isfile(ta_bin) and os.access(ta_bin, os.X_OK)):
-            raise ValueError(
-                f"TabularAllSAT binary not found or not executable: {ta_bin}"
-            )
+            raise ValueError(f"TabularAllSAT binary not found or not executable: {ta_bin}")
 
         self.ta_bin = ta_bin
 
@@ -79,9 +77,7 @@ class TabularAllSATInterface(ProjectedModelEnumerator):
             formula = LabelCNFizer().convert_as_formula(formula)
         yield from self._invoke_solver(formula, projected_vars, total)
 
-    def _invoke_solver(
-        self, formula: FNode, projected_vars: list[FNode], total: bool
-    ) -> Iterator[dict[FNode, bool]]:
+    def _invoke_solver(self, formula: FNode, projected_vars: list[FNode], total: bool) -> Iterator[dict[FNode, bool]]:
         with TemporaryDirectory() as tmpdir:
             dimacs_file = f"{tmpdir}/input.dimacs"
 
@@ -95,9 +91,7 @@ class TabularAllSATInterface(ProjectedModelEnumerator):
             cmd += [dimacs_file]
             _run_cmd(cmd, tmpdir)
 
-            yield from self._read_models(
-                f"{tmpdir}/output.txt", dimacs.int_list_to_model
-            )
+            yield from self._read_models(f"{tmpdir}/output.txt", dimacs.int_list_to_model)
 
     @staticmethod
     def _read_models(
@@ -156,14 +150,10 @@ class ParallelWrapper(ProjectedModelEnumerator):
 
         model = [
             atom if value else mgr.Not(atom)
-            for atom, value in (
-                (mgr.normalize(a), v) for a, v in _PARTIAL_MODELS[model_id].items()
-            )
+            for atom, value in ((mgr.normalize(a), v) for a, v in _PARTIAL_MODELS[model_id].items())
         ]
 
-        found_models = self.ta_interface.projected_allsat(
-            mgr.And(_PHI, *model), projected_vars=_PHI_ATOMS, total=True
-        )
+        found_models = self.ta_interface.projected_allsat(mgr.And(_PHI, *model), projected_vars=_PHI_ATOMS, total=True)
 
         return list(found_models)
 
@@ -178,11 +168,7 @@ class ParallelWrapper(ProjectedModelEnumerator):
             partial_projected_vars = projected_vars[: self.num_vars_per_partial_model]
         else:
             partial_projected_vars = projected_vars
-        partial_models = list(
-            self.ta_interface.projected_allsat(
-                formula, partial_projected_vars, total=False
-            )
-        )
+        partial_models = list(self.ta_interface.projected_allsat(formula, partial_projected_vars, total=False))
         print(f"Found {len(partial_models)} partial models")
         worker_args = [(i,) for i in range(len(partial_models))]
 
@@ -198,10 +184,7 @@ class ParallelWrapper(ProjectedModelEnumerator):
             # Use imap_unordered to process results as they complete
             for models in pool.imap_unordered(self._parallel_worker, worker_args):
                 model_count += len(models)
-                yield from (
-                    {mgr.normalize(var): value for var, value in model.items()}
-                    for model in models
-                )
+                yield from ({mgr.normalize(var): value for var, value in model.items()} for model in models)
         print(f"Total models found: {model_count}", flush=True)
 
 
