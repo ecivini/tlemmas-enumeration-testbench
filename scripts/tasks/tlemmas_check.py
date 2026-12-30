@@ -50,7 +50,7 @@ def process_raw_tlemmas(raw_tlemmas: FNode) -> list[FNode]:
 
 
 def gt_model_count(logs: dict) -> int:
-    return logs["T-DDNNF"]["Total models"]
+    return logs["Total models"]
 
 
 def parse_args() -> argparse.Namespace:
