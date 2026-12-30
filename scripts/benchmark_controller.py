@@ -127,13 +127,13 @@ def task_gen(
 
 
 def task_check(
-    item: tuple[Path, Path],
+    item: tuple[Path, Path, Path | None],
     config: Config,
     output_dir: Path,
     tlemmas: dict[str, Path],
     gt_tlemmas: dict[str, Path],
 ) -> tuple[Path, str | None]:
-    formula, benchmark_root = item
+    formula, benchmark_root, queries_dir = item
     print(f"[+] Checking T-lemmas: {formula}")
 
     instance_id = formula.parent.relative_to(benchmark_root)
@@ -155,6 +155,8 @@ def task_check(
         config.check_proj_vars,
         gt_logs,
     ]
+    if queries_dir is not None:
+        cmd.extend(["--queries-dir", str(queries_dir)])
     return execute_task(cmd, formula, config)
 
 
@@ -238,17 +240,15 @@ def main() -> None:
     output_dir = config.results / args.test_name
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    items: list[tuple[Path, Path, Path | None]] | list[tuple[Path, Path]]
+    raw = get_pending_items(config.benchmarks, output_dir)
+    items = [(f, root, _queries_dir_for(f)) for f, root in raw]
     worker: Callable
 
     if args.task == "tlemmas_gen":
-        raw = get_pending_items(config.benchmarks, output_dir)
-        items = [(f, root, _queries_dir_for(f)) for f, root in raw]
         worker = partial(task_gen, config=config, output_dir=output_dir, args=args)
     else:
         tlemmas = index_tlemmas(config.tlemmas_dir)
         gt_tlemmas = index_tlemmas(config.gt_tlemmas_dir)
-        items = get_pending_items(config.benchmarks, output_dir)
         worker = partial(
             task_check,
             config=config,
@@ -266,7 +266,7 @@ def main() -> None:
 
     with Pool(processes=config.processes, initializer=init_worker) as pool:
         try:
-            for item, error in pool.imap_unordered(worker, items):  # type: ignore[arg-type]
+            for item, error in pool.imap_unordered(worker, items):
                 if error:
                     errors[str(item)] = error
         except KeyboardInterrupt:

@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from pysmt.fnode import FNode
-from pysmt.shortcuts import And, is_sat, read_smtlib, write_smtlib
+from pysmt.shortcuts import And, is_sat, write_smtlib
+from tasks.atoms import load_problem, normalize_atoms
 from tlemma_enum.formula import get_theory_atoms
 from tlemma_enum.solvers import (
     DivideByPartialAllSMTStrategy,
@@ -21,7 +22,6 @@ from tlemma_enum.solvers import (
     WithPartitioningWrapper,
     WithProjectionWrapper,
 )
-from tlemma_enum.util.pysmt import SuspendTypeChecking
 from tlemma_enum.walkers.normalizer import NormalizerWalker
 
 DIVIDE_STRATEGIES: dict[str, DivideStrategy] = {
@@ -80,11 +80,7 @@ def run_enumeration(
     norm = NormalizerWalker(solver.get_converter())
 
     formula = norm.normalize(formula)
-    atoms = [
-        natom.arg(0) if natom.is_not() else natom
-        for atom in atoms
-        if not (natom := norm.normalize(atom)).is_bool_constant()
-    ]
+    atoms = normalize_atoms(atoms, norm)
 
     if logger is not None:
         logger["Atoms count"] = len(atoms)
@@ -170,15 +166,7 @@ def main() -> None:
     args = parser.parse_args()
 
     logger: dict = {}
-    with SuspendTypeChecking():
-        formula = read_smtlib(str(args.formula))
-    atoms = list(formula.get_atoms())
-
-    with SuspendTypeChecking():
-        if args.queries_dir is not None:
-            for query_file in sorted(args.queries_dir.glob("*.smt2")):
-                query = read_smtlib(str(query_file))
-                atoms.extend(query.get_atoms())
+    formula, atoms = load_problem(args.formula, args.queries_dir)
 
     solver = create_solver(
         solver_type=args.solver,

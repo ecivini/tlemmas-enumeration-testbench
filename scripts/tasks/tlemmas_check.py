@@ -3,13 +3,16 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Iterable
 
 from pysmt.fnode import FNode
 from pysmt.oracles import get_logic
 from pysmt.shortcuts import And, Iff, Not, Solver, read_smtlib
+from tasks.atoms import load_problem, normalize_atoms
 from tasks.tabularallsat import ParallelWrapper, TabularAllSATInterface
-from tlemma_enum.formula import get_normalized
+from tlemma_enum.formula import get_normalized, get_theory_atoms
+from tlemma_enum.walkers.normalizer import NormalizerWalker
 from tlemma_enum.walkers.walker_bool_abstraction import (
     BooleanAbstractionWalker,
 )
@@ -61,7 +64,8 @@ def parse_args() -> argparse.Namespace:
             "T-satisfying."
         )
     )
-    parser.add_argument("input_formula", help="Path to input SMT-LIB formula")
+    parser.add_argument("input_formula", type=Path, help="Path to input SMT-LIB formula")
+    parser.add_argument("--queries-dir", type=Path, help="Directory of query formulas to add atoms from")
     parser.add_argument("base_output_path", help="Base path for output files")
     parser.add_argument(
         "tlemmas_to_check_path",
@@ -93,7 +97,7 @@ def main():
     if not os.path.exists(base_output_path):
         os.makedirs(base_output_path)
 
-    phi = read_smtlib(args.input_formula)
+    phi, atoms = load_problem(args.input_formula, args.queries_dir)
     # Process T-lemmas to check
     tlemmas_path = args.tlemmas_to_check_path
     if not os.path.isfile(tlemmas_path):
@@ -111,21 +115,18 @@ def main():
 
     start_time = time.time()
 
-    normalize_solver = Solver("msat")
-    phi = get_normalized(phi, normalize_solver.converter)
-
-    # ---- Generate lemmas ----
-    print("Generating T-lemmas...")
-    phi_atoms = list(phi.get_atoms())
-
-    # ---- Build Boolean abstraction of phi & lemmas ----
     print("Normalizing T-lemmas...")
-    lemmas = [get_normalized(lemma, normalize_solver.converter) for lemma in tlemmas]
+    with Solver("msat") as normalize_solver:
+        norm = NormalizerWalker(normalize_solver.converter)
+        phi = norm.normalize(phi)
+        theory_atoms = dict.fromkeys(get_theory_atoms(normalize_atoms(atoms, norm)))
+        lemmas = [get_normalized(lemma, normalize_solver.converter) for lemma in tlemmas]
 
     print("building boolean abstraction...")
+    phi_atoms = phi.get_atoms()
     phi_and_lemmas = And(phi, *lemmas)
     phi_and_lemmas_atoms = phi_and_lemmas.get_atoms()
-    assert set(phi_atoms) <= phi_and_lemmas_atoms
+    assert phi_atoms <= phi_and_lemmas_atoms
     bool_walker = BooleanAbstractionWalker(atoms=phi_and_lemmas_atoms)
     phi_and_lemmas_abstr = bool_walker.walk(phi_and_lemmas)
     phi_abstr = bool_walker.walk(phi)
@@ -154,7 +155,6 @@ def main():
     # Check phi_and_lemmas is t-reduced
     print("Refining Boolean abstraction ...")
     # enumerate projected on theory atoms, as T-satisfiability only depends on them
-    theory_atoms = [atom for atom in phi_atoms if atom.is_theory_relation()]
     theory_atoms_abstr = [bool_walker.walk(atom) for atom in theory_atoms]
     refinement_walker = RefinementWalker(abstraction=bool_walker.abstraction)
     refined_models = [
@@ -174,7 +174,7 @@ def main():
     logger["T-LEMMAS CHECK"] = {}
     logger["T-LEMMAS CHECK"]["Total time"] = time.time() - start_time
 
-    log_path = os.path.join(sys.argv[2], "logs.json")
+    log_path = os.path.join(base_output_path, "logs.json")
     with open(log_path, "w") as log_file:
         json.dump(logger, log_file, indent=4)
 
