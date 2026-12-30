@@ -59,6 +59,8 @@ def find_tlemmas_path(logs_path: Path) -> Path | None:
 def get_tlemmas_from_path(tlemmas_path: Path) -> list[FNode]:
     with SuspendTypeChecking():
         tlemmas_and = read_smtlib(str(tlemmas_path))
+    if tlemmas_and.is_true():
+        return []
     if tlemmas_and.is_and():
         return list(tlemmas_and.args())
     if tlemmas_and.is_or():

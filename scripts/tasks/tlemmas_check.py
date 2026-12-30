@@ -39,6 +39,8 @@ def assert_phi_equiv_phi_and_lemmas(phi: FNode, phi_and_lemmas):
 
 
 def process_raw_tlemmas(raw_tlemmas: FNode) -> list[FNode]:
+    if raw_tlemmas.is_true():
+        return []
     if raw_tlemmas.is_and():
         return list(raw_tlemmas.args())
     elif raw_tlemmas.is_or():
@@ -121,7 +123,7 @@ def main():
     lemmas = [get_normalized(lemma, normalize_solver.converter) for lemma in tlemmas]
 
     print("building boolean abstraction...")
-    phi_and_lemmas = And(phi, And(lemmas))
+    phi_and_lemmas = And(phi, *lemmas)
     phi_and_lemmas_atoms = phi_and_lemmas.get_atoms()
     assert set(phi_atoms) <= phi_and_lemmas_atoms
     bool_walker = BooleanAbstractionWalker(atoms=phi_and_lemmas_atoms)
