@@ -3,8 +3,9 @@
 ## Dependencies
 
 ```bash
-# Install dependencies
-$ pip3 install .
+# Install the locked IJCAR 2026 dependencies with uv
+$ uv sync --locked
+$ source .venv/bin/activate
 
 # Install MathSAT via PySMT
 $ pysmt-install --msat
@@ -14,7 +15,8 @@ $ git clone https://github.com/giuspek/tabularAllSAT.git
 $ cd tabularAllSAT/cdcl-vsads
 $ ./configure
 $ make
-$ export TABULARALLSAT_PATH=$(pwd)/solver
+$ export TABULARALLSAT_PATH="$(pwd)/solver"
+$ cd ../..
 ```
 
 ## How to run
